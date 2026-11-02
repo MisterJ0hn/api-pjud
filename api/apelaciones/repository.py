@@ -57,9 +57,15 @@ async def _filas_por_libro(session: AsyncSession, corte: int, rol: int, anio: in
     )
 
 
-def _elegir(filas: list[CausaApelaciones], libro: str | None) -> CausaApelaciones | None:
-    """Con `libro`: la fila de ese libro (comparado sin acentos/mayusculas). Sin `libro`: la
-    unica fila que exista; si hay varias es ambiguo -> `CampoInvalidoError('libro')`."""
+def _elegir(
+    filas: list[CausaApelaciones], libro: str | None, caratulado: str | None = None
+) -> CausaApelaciones | None:
+    """Con `caratulado`: solo las filas con ese caratulado (sin acentos/mayusculas). Con
+    `libro`: la fila de ese libro (comparado igual). Sin `libro`: la unica fila que exista; si
+    hay varias es ambiguo -> `CampoInvalidoError('libro')`."""
+    if caratulado and caratulado.strip():
+        k = clave_texto(caratulado)
+        filas = [f for f in filas if clave_texto(f.caratulado) == k]
     if libro:
         k = clave_texto(libro)
         return next((f for f in filas if clave_texto(f.libro) == k), None)
@@ -69,28 +75,28 @@ def _elegir(filas: list[CausaApelaciones], libro: str | None) -> CausaApelacione
 
 
 async def buscar_causa(
-    session: AsyncSession, corte: int, libro: str | None, rol: int, anio: int
+    session: AsyncSession, corte: int, libro: str | None, rol: int, anio: int, caratulado: str | None = None
 ) -> CausaApelaciones | None:
-    return _elegir(await _filas_por_libro(session, corte, rol, anio), libro)
+    return _elegir(await _filas_por_libro(session, corte, rol, anio), libro, caratulado)
 
 
 async def obtener_o_crear_causa(
-    session: AsyncSession, corte: int, libro: str | None, rol: int, anio: int
+    session: AsyncSession, corte: int, libro: str | None, rol: int, anio: int, caratulado: str | None = None
 ) -> CausaApelaciones:
-    existente = _elegir(await _filas_por_libro(session, corte, rol, anio), libro)
+    existente = _elegir(await _filas_por_libro(session, corte, rol, anio), libro, caratulado)
     if existente is not None:
         return existente
 
     causa = CausaApelaciones(
-        corte=corte, libro=_clave_libro(libro), rol=rol, anio=anio, corte_nombre=CORTES.get(corte),
-        estado_sync="Pendiente",
+        corte=corte, libro=_clave_libro(libro), rol=rol, anio=anio, caratulado=(caratulado or "").strip(),
+        corte_nombre=CORTES.get(corte), estado_sync="Pendiente",
     )
     session.add(causa)
     try:
         await session.commit()
     except IntegrityError:
         await session.rollback()
-        return _elegir(await _filas_por_libro(session, corte, rol, anio), libro)  # type: ignore[return-value]
+        return _elegir(await _filas_por_libro(session, corte, rol, anio), libro, caratulado)  # type: ignore[return-value]
     await session.refresh(causa)
     return causa
 
@@ -204,6 +210,7 @@ async def construir_causa_detalle(session: AsyncSession, causa: CausaApelaciones
             causa.fecha_ultima_sincronizacion.date().isoformat() if causa.fecha_ultima_sincronizacion else None
         ),
         libro=causa.libro_texto,
+        caratulado=causa.caratulado or None,
         fecha=causa.fecha,
         estado_recurso=causa.estado_recurso,
         estado_procesal=causa.estado_procesal,

@@ -514,10 +514,12 @@ async def sincronizar_causa_apelaciones(
     if privada:
         # Mis Causas no filtra por corte: la sesion la usa para elegir la fila correcta.
         sesion_pjud.corte_nombre = CORTES.get(causa.corte)
+        sesion_pjud.caratulado = causa.caratulado or None
         resultado = await sesion_pjud.buscar_y_extraer_privada(causa.libro, causa.rol, causa.anio, progreso=progreso)
     else:
         resultado = await sesion_pjud.buscar_y_extraer_apelaciones(
-            causa.corte, causa.libro or None, causa.rol, causa.anio, progreso=progreso
+            causa.corte, causa.libro or None, causa.rol, causa.anio, progreso=progreso,
+            caratulado=causa.caratulado or None,
         )
 
     if resultado.get("libros"):
@@ -529,7 +531,11 @@ async def sincronizar_causa_apelaciones(
             f"libros disponibles: {', '.join(resultado['libros'])}."
         )
     if not resultado.get("encontrada"):
-        raise CausaNoEncontrada(f"Recurso {causa.libro or '?'}-{causa.rol}-{causa.anio} no encontrado en PJUD")
+        raise CausaNoEncontrada(
+            f"Recurso {causa.libro or '?'}-{causa.rol}-{causa.anio}"
+            + (f" con caratulado '{causa.caratulado}'" if causa.caratulado else "")
+            + " no encontrado en PJUD"
+        )
     if resultado.get("error"):
         raise RuntimeError(resultado["error"])
 
@@ -552,6 +558,7 @@ async def sincronizar_causa_apelaciones(
                     CausaApelaciones.libro == libro_real,
                     CausaApelaciones.rol == causa.rol,
                     CausaApelaciones.anio == causa.anio,
+                    CausaApelaciones.caratulado == causa.caratulado,
                     CausaApelaciones.id != causa.id,
                 )
             )

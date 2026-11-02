@@ -8,8 +8,18 @@ Request:
 {
     "rol":23414,
     "anio":2026,
-    "corte":"C.A. de Santiago"
+    "corte":"C.A. de Santiago",
+    "caratulado":"TESORERÍA GENERAL DE LA REPUBLICA DE CHILE/CONTRERAS", // recomendado, ver nota
 }
+
+Nota sobre `caratulado` (aplica a sincronizar_apelaciones y consultar_apelaciones, publico y privado):
+el mismo corte/rol/anio puede repetirse en la lista de resultados (Consulta Unificada y Mis Causas),
+lo que generaba causas duplicadas. El caratulado es la columna "Caratulado" de esa lista; se compara
+exacto (sin acentos, mayusculas ni espacios extra) para elegir la fila correcta antes de abrir el
+detalle. Es parte de la identidad de la causa (corte + libro + rol + anio + caratulado): la misma
+combinacion con otro caratulado es otra causa. Si no se informa, se mantiene el comportamiento anterior
+(si hay varias filas, falla pidiendo `libro`/`caratulado`). Si se informa y ninguna fila lo coincide,
+la sincronizacion termina como "no encontrado".
 
 Causas privadas (con login en la Oficina Judicial Virtual): agregar al request de
 sincronizar_penal los campos rut, clave y metodo_login (1 = Clave Poder Judicial,
@@ -20,6 +30,7 @@ Request:
     "rol":23414,
     "anio":2026,
     "corte":"C.A. de Santiago",
+    "caratulado":"TESORERÍA GENERAL DE LA REPUBLICA DE CHILE/CONTRERAS",
     "rut": "12345678-9",
     "clave": "****",
     "metodo_login": 1
@@ -37,11 +48,11 @@ Response 400
 
 Luego de sincronizar, el usuario podrá consultar causa con el método consultar_apelaciones:
 Request:
-Request:
 {
     "rol":23414,
     "anio":2026,
     "corte":"C.A. de Santiago",
+    "caratulado":"TESORERÍA GENERAL DE LA REPUBLICA DE CHILE/CONTRERAS",
     "rut": "12345678-9",
     "clave": "****",
     "metodo_login": 1
@@ -57,6 +68,7 @@ Response:
         "detalle_estado": "Obteniendo historia de cuaderno Principal", // paso actual mientras estado=Sincronizando; null cuando estado=Completo
         "fecha_ultima_sincronizacion": "2026-08-10",
         "libro": "Civil - 23414 - 2026",
+        "caratulado": "TESORERÍA GENERAL DE LA REPUBLICA DE CHILE/CONTRERAS", // el informado en la request
         "fecha": "13/10/2026",
         "estado_recurso": "Vigente",
         "estado_procesal":"Ingresada",

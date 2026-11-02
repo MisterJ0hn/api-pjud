@@ -51,7 +51,7 @@ async def sincronizar_apelaciones(
     credenciales = normalizar_credenciales(body.rut, body.clave, body.metodo_login, obligatorias=False)
     corte = _corte_o_400(body.corte)
 
-    causa = await obtener_o_crear_causa(session, corte, body.libro, body.rol, body.anio)
+    causa = await obtener_o_crear_causa(session, corte, body.libro, body.rol, body.anio, body.caratulado)
 
     # Se leen antes del CAS de lock: ese commit expira los atributos del ORM.
     sync_iniciado_en = causa.sync_iniciado_en
@@ -109,7 +109,7 @@ async def consultar_apelaciones(
     session: AsyncSession = Depends(get_session),
 ):
     corte = _corte_o_400(body.corte)
-    causa = await buscar_causa(session, corte, body.libro, body.rol, body.anio)
+    causa = await buscar_causa(session, corte, body.libro, body.rol, body.anio, body.caratulado)
     await exigir_acceso(session, "apelaciones", causa, body.rut)
 
     detalle = await construir_causa_detalle(session, causa)

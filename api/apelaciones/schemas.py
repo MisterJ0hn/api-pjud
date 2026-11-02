@@ -14,6 +14,10 @@ class CausaApelacionesRequest(BaseModel):
     # puede existir en varios libros de la misma Corte; si hay mas de uno y no se indica,
     # la sincronizacion falla pidiendolo.
     libro: str | None = Field(default=None, max_length=80)
+    # Caratulado del recurso, tal como aparece en la columna "Caratulado" de la Consulta
+    # Unificada / Mis Causas. Distingue recursos repetidos con el mismo corte/rol/anio: la
+    # busqueda en PJUD elige la fila con ese caratulado exacto (sin acentos/mayusculas).
+    caratulado: str | None = Field(default=None, max_length=500)
 
 
 class ConsultarApelacionesRequest(CausaApelacionesRequest):
@@ -85,6 +89,7 @@ class CausaApelacionesDetalle(BaseModel):
     ultimo_error: str | None = None
     fecha_ultima_sincronizacion: str | None = None
     libro: str | None = None
+    caratulado: str | None = None
     fecha: str | None = None
     estado_recurso: str | None = None
     estado_procesal: str | None = None

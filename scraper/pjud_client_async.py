@@ -1470,11 +1470,19 @@ class PjudSessionPrivada(_PjudModalScraper):
 
             objetivo = self._texto_fila_privada(tipo, rol, anio)
             abierta = await page.evaluate(
-                """([objetivo, paneId, exacto, corte]) => {
+                """([objetivo, paneId, exacto, corte, caratulado]) => {
                     const norm = s => (s || '').replace(/\\s+/g, '').toUpperCase();
+                    const normTxt = s => (s || '').normalize('NFD').replace(/[\\u0300-\\u036f.]/g, '')
+                        .replace(/\\s+/g, ' ').trim().toLowerCase();
                     const obj = norm(objetivo);
-                    const celdas = Array.from(document.querySelectorAll('#' + paneId + ' td'))
+                    let celdas = Array.from(document.querySelectorAll('#' + paneId + ' td'))
                         .filter(td => exacto ? norm(td.textContent) === obj : norm(td.textContent).includes(obj));
+                    // Con caratulado, solo las filas con ese caratulado exacto (col. 4).
+                    if (caratulado) {
+                        const kc = normTxt(caratulado);
+                        celdas = celdas.filter(td => td.parentElement.cells[3]
+                            && normTxt(td.parentElement.cells[3].textContent) === kc);
+                    }
                     // Con varias coincidencias se prefiere la fila de la corte pedida (col. 3).
                     const deCorte = corte
                         ? celdas.filter(td => td.parentElement.cells[2] && norm(td.parentElement.cells[2].textContent) === norm(corte))
@@ -1486,7 +1494,10 @@ class PjudSessionPrivada(_PjudModalScraper):
                     clickable.click();
                     return true;
                 }""",
-                [objetivo, self.PANE_COMPETENCIA, self.MATCH_EXACTO_CELDA, getattr(self, "corte_nombre", None)],
+                [
+                    objetivo, self.PANE_COMPETENCIA, self.MATCH_EXACTO_CELDA, getattr(self, "corte_nombre", None),
+                    getattr(self, "caratulado", None),
+                ],
             )
             if abierta is None:
                 logger.info("Causa privada %s no encontrada en Mis Causas", objetivo)
@@ -2006,11 +2017,16 @@ class PjudSessionApelacionesAsync(_ExtraccionApelaciones, PjudSessionAsync):
             """() => Array.from(document.querySelectorAll('#dtaTableDetalle tbody tr'))
                 .filter(tr => tr.cells.length > 7)
                 .map((tr, idx) => ({idx, rol: tr.cells[1].textContent.trim(),
-                                    corte: tr.cells[2].textContent.trim()}))"""
+                                    corte: tr.cells[2].textContent.trim(),
+                                    caratulado: tr.cells[3].textContent.trim()}))"""
         )
 
-    async def buscar_y_extraer_apelaciones(self, corte: int, libro: str | None, rol, anio, progreso=None) -> dict:
-        """Busca el recurso en la Consulta Unificada y extrae el modal de detalle.
+    async def buscar_y_extraer_apelaciones(
+        self, corte: int, libro: str | None, rol, anio, progreso=None, caratulado: str | None = None
+    ) -> dict:
+        """Busca el recurso en la Consulta Unificada y extrae el modal de detalle. Con
+        `caratulado` solo se consideran las filas cuyo caratulado coincide exactamente (sin
+        acentos/mayusculas/espacios extra): el mismo corte/rol/anio puede repetirse.
         Devuelve {"encontrada": False} si no hay resultados; {"encontrada": False, "libros":
         [...]} si hay varios libros y no se indico `libro` (o el indicado no esta); o
         {"encontrada": True, **detalle}."""
@@ -2040,6 +2056,15 @@ class PjudSessionApelacionesAsync(_ExtraccionApelaciones, PjudSessionAsync):
                 m = patron.match(f["rol"])
                 if m and int(m.group(2)) == int(rol) and int(m.group(3)) == int(anio):
                     candidatas.append({**f, "libro": m.group(1).strip()})
+            if candidatas and caratulado:
+                kc = clave_texto(caratulado)
+                exactas = [c for c in candidatas if clave_texto(c["caratulado"]) == kc]
+                if not exactas:
+                    logger.info(
+                        "Recurso corte=%s rol=%s anio=%s: ninguna fila con caratulado %r (hay: %s)",
+                        corte, rol, anio, caratulado, [c["caratulado"] for c in candidatas],
+                    )
+                candidatas = exactas
             if not candidatas:
                 logger.info("Recurso corte=%s rol=%s anio=%s no encontrado", corte, rol, anio)
                 return {"encontrada": False}
@@ -2106,6 +2131,7 @@ class PjudSessionApelacionesPrivada(_ExtraccionApelaciones, PjudSessionPrivada):
 
     MATCH_EXACTO_CELDA = True
     corte_nombre: str | None = None  # lo fija el sincronizador; desambigua por la columna "Corte"
+    caratulado: str | None = None  # lo fija el sincronizador; desambigua por la columna "Caratulado"
 
     def _texto_fila_privada(self, tipo: str, rol, anio) -> str:
         # Confirmado con ejemplos/causa apelaciones/busqueda.html: columnas lupa / Rol ("261-2026",
@@ -2132,4 +2158,7 @@ class PjudSessionApelacionesPrivada(_ExtraccionApelaciones, PjudSessionPrivada):
         if self.corte_nombre:
             de_corte = [f for f in filas if clave_texto(f["corte"]) == clave_texto(self.corte_nombre)]
             filas = de_corte or filas
+        if self.caratulado:
+            # Con caratulado la fila queda determinada: no hay ambiguedad que informar.
+            filas = [f for f in filas if clave_texto(f["caratulado"]) == clave_texto(self.caratulado)]
         return [f"{f['caratulado']} ({f['corte']})" for f in filas] if len(filas) > 1 else []

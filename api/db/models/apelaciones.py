@@ -39,6 +39,9 @@ class CausaApelaciones(Base):
     libro: Mapped[str] = mapped_column(String(80), nullable=False, default="")
     rol: Mapped[int] = mapped_column(Integer, nullable=False)
     anio: Mapped[int] = mapped_column(Integer, nullable=False)
+    # Caratulado tal como lo informa el cliente (columna "Caratulado" de la lista de PJUD).
+    # Distingue recursos distintos con el mismo corte/libro/rol/anio. "" si no se informo.
+    caratulado: Mapped[str] = mapped_column(String(500), nullable=False, default="", server_default="")
 
     # Cabecera pestana "Recurso".
     libro_texto: Mapped[str | None] = mapped_column(String(120), nullable=True)  # "Civil - 23414 - 2026"
@@ -76,7 +79,7 @@ class CausaApelaciones(Base):
     )
 
     __table_args__ = (
-        UniqueConstraint("corte", "libro", "rol", "anio", name="uq_causas_apelaciones_clave_natural"),
+        UniqueConstraint("corte", "libro", "rol", "anio", "caratulado", name="uq_causas_apelaciones_clave_natural"),
         CheckConstraint(f"estado_sync IN {ESTADOS_SYNC}", name="ck_causas_apelaciones_estado_sync"),
     )
 
