@@ -17,6 +17,7 @@ from api.db.models.acceso import (
     UsuarioFamiliaPermitido,
     UsuarioLaboralPermitido,
     UsuarioPenalPermitido,
+    UsuarioSupremaPermitido,
 )
 from api.db.models.auth import ClienteApi, TokenAcceso, Usuario
 from api.db.models.cabecera import AnexoCausa, InformacionReceptor
@@ -91,10 +92,33 @@ from api.db.models.movimientos import (
     MovimientoHistoriaDoc,
     Notificacion,
 )
+from api.db.models.suprema import (
+    AgregadoSuprema,
+    CausaSuprema,
+    DocumentoCausaSuprema,
+    DocumentoSuprema,
+    LitiganteSuprema,
+    MovimientoSuprema,
+    MovimientoSupremaAnexo,
+    MovimientoSupremaDoc,
+    TextoSuprema,
+    TomoSuprema,
+)
 from api.db.models.sync_job import SyncJob
 from api.db.models.tribunales import TribunalCatalogo
 
 __all__ = [
+    "UsuarioSupremaPermitido",
+    "CausaSuprema",
+    "DocumentoSuprema",
+    "MovimientoSuprema",
+    "MovimientoSupremaDoc",
+    "MovimientoSupremaAnexo",
+    "LitiganteSuprema",
+    "TextoSuprema",
+    "TomoSuprema",
+    "DocumentoCausaSuprema",
+    "AgregadoSuprema",
     "UsuarioApelacionesPermitido",
     "CausaApelaciones",
     "DocumentoApelaciones",

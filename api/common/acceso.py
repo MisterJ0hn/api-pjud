@@ -30,6 +30,7 @@ from api.db.models.acceso import (
     UsuarioFamiliaPermitido,
     UsuarioLaboralPermitido,
     UsuarioPenalPermitido,
+    UsuarioSupremaPermitido,
 )
 from api.errors.exceptions import CausaPrivadaError, NoEncontradoError
 
@@ -43,6 +44,7 @@ MODELO_USUARIO_PERMITIDO = {
     "cobranza": UsuarioCobranzaPermitido,
     "penal": UsuarioPenalPermitido,
     "apelaciones": UsuarioApelacionesPermitido,
+    "suprema": UsuarioSupremaPermitido,
 }
 
 

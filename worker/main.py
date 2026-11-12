@@ -27,6 +27,7 @@ from api.db.models.cobranza import CausaCobranza
 from api.db.models.familia import CausaFamilia
 from api.db.models.laboral import CausaLaboral
 from api.db.models.penal import CausaPenal
+from api.db.models.suprema import CausaSuprema
 from api.db.models.sync_job import SyncJob
 from api.db.session_async import AsyncSessionLocal
 from api.logging_config import configurar_logger
@@ -44,6 +45,8 @@ from scraper.pjud_client_async import (
     PjudSessionPenalAsync,
     PjudSessionPenalPrivada,
     PjudSessionPrivada,
+    PjudSessionSupremaAsync,
+    PjudSessionSupremaPrivada,
 )
 from worker.callback import preparar_callback, run_callbacks
 from worker.sync_apelaciones import LibroAmbiguoError, sincronizar_causa_apelaciones
@@ -52,6 +55,7 @@ from worker.sync_cobranza import sincronizar_causa_cobranza
 from worker.sync_familia import sincronizar_causa_familia
 from worker.sync_laboral import sincronizar_causa_laboral
 from worker.sync_penal import sincronizar_causa_penal
+from worker.sync_suprema import sincronizar_causa_suprema
 
 logger = configurar_logger("pjud.worker", "worker.log")
 
@@ -73,6 +77,7 @@ COMPETENCIA_MODELO = {
     "cobranza": CausaCobranza,
     "penal": CausaPenal,
     "apelaciones": CausaApelaciones,
+    "suprema": CausaSuprema,
 }
 
 
@@ -87,6 +92,8 @@ def _competencia_job(job: SyncJob) -> str:
         return "penal"
     if job.causa_apelaciones_id is not None:
         return "apelaciones"
+    if job.causa_suprema_id is not None:
+        return "suprema"
     return "civil"
 
 
@@ -101,6 +108,8 @@ def _causa_id_job(job: SyncJob, competencia: str):
         return job.causa_penal_id
     if competencia == "apelaciones":
         return job.causa_apelaciones_id
+    if competencia == "suprema":
+        return job.causa_suprema_id
     return job.causa_id
 
 
@@ -181,6 +190,7 @@ SESIONES_PUBLICAS = {
     "cobranza": PjudSessionCobranzaAsync,
     "penal": PjudSessionPenalAsync,
     "apelaciones": PjudSessionApelacionesAsync,
+    "suprema": PjudSessionSupremaAsync,
 }
 SESIONES_PRIVADAS = {
     "civil": PjudSessionPrivada,
@@ -189,6 +199,7 @@ SESIONES_PRIVADAS = {
     "cobranza": PjudSessionCobranzaPrivada,
     "penal": PjudSessionPenalPrivada,
     "apelaciones": PjudSessionApelacionesPrivada,
+    "suprema": PjudSessionSupremaPrivada,
 }
 SINCRONIZADORES = {
     "civil": sincronizar_causa,
@@ -196,6 +207,7 @@ SINCRONIZADORES = {
     "cobranza": sincronizar_causa_cobranza,
     "penal": sincronizar_causa_penal,
     "apelaciones": sincronizar_causa_apelaciones,
+    "suprema": sincronizar_causa_suprema,
 }
 
 

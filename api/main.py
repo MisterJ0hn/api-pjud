@@ -11,6 +11,7 @@ from api.penal.router import router as penal_router
 from api.errors.handlers import registrar_exception_handlers
 from api.logging_config import configurar_logger
 from api.public_docs.router import router as public_docs_router
+from api.suprema.router import router as suprema_router
 
 configurar_logger("pjud.api", "api.log")
 
@@ -26,6 +27,7 @@ app.include_router(cobranza_router)
 app.include_router(familia_router)
 app.include_router(laboral_router)
 app.include_router(penal_router)
+app.include_router(suprema_router)
 app.include_router(public_docs_router)
 
 

@@ -1360,7 +1360,7 @@ class PjudSessionPrivada(_PjudModalScraper):
 
     async def _ir_a_mis_causas(self) -> None:
         page = self._page
-        tab_sel = f"#{self.TAB_COMPETENCIA}"
+        tab_sel = self.TAB_SELECTOR or f"#{self.TAB_COMPETENCIA}"
         # La seccion "Mis Causas" (y con ella la pestana) carga por AJAX; se reintenta un
         # par de veces porque a veces el indexN todavia esta inicializando.
         for _ in range(4):
@@ -1440,6 +1440,12 @@ class PjudSessionPrivada(_PjudModalScraper):
     # Apelaciones: la celda "Rol" de Mis Causas es solo "261-2026" (sin libro), asi que se
     # compara la celda completa en vez de buscar el texto dentro de ella.
     MATCH_EXACTO_CELDA = False
+    # Posicion (0-based) de las columnas "Caratulado" y "Corte" en la tabla de Mis Causas
+    # (Suprema no trae la columna Tipo, asi que corren una posicion).
+    COL_CARATULADO = 3
+    COL_CORTE = 2
+    # Selector CSS de la pestana si no tiene id (la de Suprema es `a[href="#tab1"]`).
+    TAB_SELECTOR: str | None = None
 
     async def _libros_ambiguos(self, tipo: str, rol, anio) -> list[str]:
         """Libros distintos que coinciden con rol/anio cuando no se indico `tipo`; vacio si
@@ -1470,7 +1476,7 @@ class PjudSessionPrivada(_PjudModalScraper):
 
             objetivo = self._texto_fila_privada(tipo, rol, anio)
             abierta = await page.evaluate(
-                """([objetivo, paneId, exacto, corte, caratulado]) => {
+                """([objetivo, paneId, exacto, corte, caratulado, colCar, colCorte]) => {
                     const norm = s => (s || '').replace(/\\s+/g, '').toUpperCase();
                     const normTxt = s => (s || '').normalize('NFD').replace(/[\\u0300-\\u036f.]/g, '')
                         .replace(/\\s+/g, ' ').trim().toLowerCase();
@@ -1480,12 +1486,12 @@ class PjudSessionPrivada(_PjudModalScraper):
                     // Con caratulado, solo las filas con ese caratulado exacto (col. 4).
                     if (caratulado) {
                         const kc = normTxt(caratulado);
-                        celdas = celdas.filter(td => td.parentElement.cells[3]
-                            && normTxt(td.parentElement.cells[3].textContent) === kc);
+                        celdas = celdas.filter(td => td.parentElement.cells[colCar]
+                            && normTxt(td.parentElement.cells[colCar].textContent) === kc);
                     }
                     // Con varias coincidencias se prefiere la fila de la corte pedida (col. 3).
                     const deCorte = corte
-                        ? celdas.filter(td => td.parentElement.cells[2] && norm(td.parentElement.cells[2].textContent) === norm(corte))
+                        ? celdas.filter(td => td.parentElement.cells[colCorte] && norm(td.parentElement.cells[colCorte].textContent) === norm(corte))
                         : [];
                     const cell = (deCorte.length ? deCorte : celdas)[0];
                     if (!cell) return null;
@@ -1496,7 +1502,7 @@ class PjudSessionPrivada(_PjudModalScraper):
                 }""",
                 [
                     objetivo, self.PANE_COMPETENCIA, self.MATCH_EXACTO_CELDA, getattr(self, "corte_nombre", None),
-                    getattr(self, "caratulado", None),
+                    getattr(self, "caratulado", None), self.COL_CARATULADO, self.COL_CORTE,
                 ],
             )
             if abierta is None:
@@ -2162,3 +2168,353 @@ class PjudSessionApelacionesPrivada(_ExtraccionApelaciones, PjudSessionPrivada):
             # Con caratulado la fila queda determinada: no hay ambiguedad que informar.
             filas = [f for f in filas if clave_texto(f["caratulado"]) == clave_texto(self.caratulado)]
         return [f"{f['caratulado']} ({f['corte']})" for f in filas] if len(filas) > 1 else []
+
+
+# --- Corte Suprema ------------------------------------------------------------
+
+# Cabecera del modal de Suprema, por pestana. Las etiquetas se repiten entre pestanas
+# ("Libro", "Corte", "Caratulado"), asi que se devuelven separadas: `suprema` (Libro/Fecha/
+# Caratulado/Estado Procesal/Ubicacion/Tipo/Movimiento Exp + iconos Texto Recurso/Tomo/
+# Documentos/Certificado de Envio/Ebook), `apelaciones` (Corte/Libro/Rol Ing/Recurso) y
+# `primera` (expediente de primera instancia; `reservado` si la pestana solo dice "Expediente
+# reservado", que es lo que se ve sin login). Panes ubicados por el texto de la pestana.
+JS_EXTRAER_CABECERA_SUPREMA = """(modalId) => {
+    const modal = document.getElementById(modalId);
+    const colorDe = el => {
+        const i = el.querySelector('i[style*="color"]');
+        if (!i) return null;
+        const m = /(?:^|;)\\s*color\\s*:\\s*([^;]+)/i.exec(i.getAttribute('style') || '');
+        if (!m) return null;
+        let c = m[1].trim().toLowerCase();
+        const rgb = /^rgba?\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)/.exec(c);
+        if (rgb) c = '#' + [rgb[1], rgb[2], rgb[3]].map(n => (+n).toString(16).padStart(2, '0')).join('');
+        return c || null;
+    };
+    const norm = s => (s || '').normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').trim().toLowerCase();
+    const paneDe = prefijo => {
+        const a = Array.from(modal.querySelectorAll('a[data-toggle="tab"]'))
+            .find(a => norm(a.textContent).startsWith(prefijo) && (a.getAttribute('href') || '').startsWith('#'));
+        return a ? modal.querySelector(a.getAttribute('href')) : null;
+    };
+    const leer = pane => {
+        const campos = {}, descargas = [], submodales = [];
+        if (!pane) return {campos, descargas, submodales, reservado: false, texto: ''};
+        pane.querySelectorAll('td').forEach(td => {
+            const strong = td.querySelector('strong');
+            const label = strong ? strong.textContent.trim().replace(/\\s*:\\s*$/, '') : '';
+            if (!label) return;
+            const form = td.querySelector('form');
+            const modalLink = td.querySelector('a[data-toggle="modal"]');
+            const clone = td.cloneNode(true);
+            const s = clone.querySelector('strong');
+            if (s) s.remove();
+            const texto = clone.textContent.replace(/\\s+/g, ' ').trim();
+            if (form && (form.getAttribute('method') || 'get').toLowerCase() === 'get') {
+                const input = form.querySelector('input');
+                if (input && input.name) {
+                    const url = new URL(form.getAttribute('action'), location.href);
+                    url.searchParams.set(input.name, input.value);
+                    descargas.push({label, url: url.toString(), color: colorDe(td)});
+                }
+            } else if (modalLink && !texto) {
+                submodales.push({label, target: modalLink.getAttribute('href'), color: colorDe(td)});
+            } else {
+                campos[label] = texto;
+            }
+        });
+        const texto = pane.innerText.replace(/\\s+/g, ' ').trim();
+        return {campos, descargas, submodales, reservado: /expediente reservado/i.test(texto), texto: texto.slice(0, 300)};
+    };
+    return {
+        suprema: leer(paneDe('corte suprema')),
+        apelaciones: leer(paneDe('expediente corte apelaciones')),
+        primera: leer(paneDe('expediente primera')),
+    };
+}"""
+
+
+class _ExtraccionSuprema(_ExtraccionApelaciones):
+    """Extraccion del modal "Detalle Causa Suprema" (mixin: va ANTES de la sesion en el MRO).
+
+    CONFIRMADO en vivo (2026-11-05, Consulta Unificada publica, causas 23414-2026 Criminal y
+    5000-2026 Civil): modal `modalDetalleSuprema` (se abre con `detalleCausaSuprema(jwt)`),
+    pestanas Corte Suprema (`#corteSuprema`) / Expediente Corte Apelaciones (`#corteApelaciones`:
+    Corte, Libro, Rol Ing, Recurso) / Expediente Primera Instancia (`#primeraInstancia`, sin
+    login solo dice "Expediente reservado") y, dentro de Corte Suprema, Movimientos
+    (`#movimientosSup`: Folio/Doc./Anexo/Ano/Fecha Tramite/Tramite/Des. Tramite/Correlativo/
+    Salas/Estado, "Doc." = form GET `docCausaSuprema.php?valorFile=`) / Litigantes
+    (`#litigantesSup`: Sujeto/Rut/Persona/Nombre o Razon Social) / Agregados
+    (`#agregadosSup`: Doc./Folio/Ano/Rit Causa/Tribunal/Materia/Caratulado) / Observacion
+    (`#observacionSup`: pares strong + valor). Popups de cabecera: `modalTextoSuprema` (Doc./
+    Fecha/Referencia/Reservado/Doc. Principal; form GET `docTextoSuprema.php` con
+    `target`=id e input `dtaDoc`), `modalTomoSuprema` (Tomo/Foja Inicio/Foja Fin/Principal) y
+    `modalDocumentosSuprema` (Doc./Doc. Fisico/Tipo Documento/Cantidad/Observacion del
+    Documento/Docto. Fisico). Ebook = form GET `newebooksuprema.php` (`dtaEbook`).
+
+    NO CONFIRMADO: pestana de primera instancia con datos (requiere login), popup de Anexo de
+    un movimiento (se detecta por el id `modalAnexo*` del trigger), filas de Documentos y
+    Agregados con datos."""
+
+    MODALES_ANEXO_HISTORIA = ()
+    MODAL_GEOREFERENCIA = None
+    PREFIJOS_HISTORIA = ("movimiento",)
+
+    async def _extraer_detalle_de_modal(self, modal_id: str) -> dict:
+        page = self._page
+        await self._esperar_contenido_detalle(modal_id)
+
+        await self._reportar("Obteniendo cabecera")
+        cab = await page.evaluate(JS_EXTRAER_CABECERA_SUPREMA, modal_id)
+
+        submodales = {}
+        if cab["suprema"].get("submodales"):
+            await self._reportar("Obteniendo documentos del recurso")
+        for sub in cab["suprema"].get("submodales", []):
+            tabla = await self._procesar_submodal(modal_id, sub["target"] or "")
+            if tabla is not None:
+                submodales[sub["label"]] = tabla
+
+        tabs = await page.evaluate(
+            """(modalId) => Array.from(document.getElementById(modalId).querySelectorAll('a[data-toggle="tab"]'))
+                .map(a => ({nombre: a.textContent.trim(), href: a.getAttribute('href')}))""",
+            modal_id,
+        )
+
+        def pane_de(*prefijos: str) -> str | None:
+            for t in tabs:
+                n = (t["nombre"] or "").strip().lower()
+                if t["href"] and t["href"].startswith("#") and any(n.startswith(p) for p in prefijos):
+                    return t["href"][1:]
+            return None
+
+        resultado: dict = {
+            "cabecera": {
+                "suprema": cab["suprema"],
+                "apelaciones": cab["apelaciones"],
+                "primera": cab["primera"],
+                "submodales": submodales,
+            },
+            "movimientos": {"headers": [], "filas": []},
+            "litigantes": {"headers": [], "filas": []},
+            "agregados": {"headers": [], "filas": []},
+            "observacion": {},
+        }
+
+        pane_mov = pane_de("movimiento")
+        if pane_mov:
+            await self._reportar("Obteniendo movimientos")
+            try:
+                await page.click(f'#{modal_id} a[href="#{pane_mov}"]')
+            except Exception:
+                pass
+            await page.wait_for_timeout(500)
+            tablas = await self._extraer_filas_con_enlaces(f"#{pane_mov}")
+            seccion = tablas[0] if tablas else {"headers": [], "filas": []}
+            # El popup de Anexo de un movimiento no esta confirmado: se toma el id de cualquier
+            # trigger `#modalAnexo*` presente en las filas.
+            ids_anexo = {
+                href[1:]
+                for fila in seccion.get("filas", [])
+                for lst in (fila.get("popups") or {}).values()
+                for href in lst
+                if href.startswith("#modalAnexo")
+            }
+            self.MODALES_ANEXO_HISTORIA = tuple(ids_anexo)
+            if ids_anexo:
+                await self._extraer_anexos_popup_historia(pane_mov, seccion)
+            resultado["movimientos"] = seccion
+        else:
+            logger.warning("Modal de Suprema sin pestana Movimientos (pestanas: %s)", [t["nombre"] for t in tabs])
+
+        for clave, etiqueta, prefijos in (
+            ("litigantes", "litigantes", ("litigant",)),
+            ("agregados", "agregados", ("agregado",)),
+        ):
+            pane = pane_de(*prefijos)
+            if not pane:
+                continue
+            await self._reportar(f"Obteniendo {etiqueta}")
+            try:
+                await page.click(f'#{modal_id} a[href="#{pane}"]')
+            except Exception:
+                pass
+            await page.wait_for_timeout(400)
+            tablas = await self._extraer_filas_con_enlaces(f"#{pane}")
+            if tablas:
+                resultado[clave] = tablas[0]
+
+        pane_obs = pane_de("observaci")
+        if pane_obs:
+            try:
+                await page.click(f'#{modal_id} a[href="#{pane_obs}"]')
+            except Exception:
+                pass
+            await page.wait_for_timeout(400)
+            resultado["observacion"] = await page.evaluate(
+                """(paneId) => {
+                    const out = {};
+                    document.querySelectorAll('#' + paneId + ' strong').forEach(s => {
+                        const label = s.textContent.trim().replace(/\\s*:\\s*$/, '');
+                        const par = s.parentElement;
+                        if (!label || !par) return;
+                        // innerText respeta los <br> como saltos de linea.
+                        let v = par.innerText.replace(s.innerText, '').replace(s.textContent, '').trim();
+                        // Si el valor quedo igual a la etiqueta (celda vacia con espacios raros), es vacio.
+                        if (v.replace(/\\s*:\\s*$/, '').trim() === label) v = '';
+                        out[label] = v;
+                    });
+                    return out;
+                }""",
+                pane_obs,
+            )
+
+        await page.evaluate(JS_CERRAR_MODAL, modal_id)
+        await page.wait_for_timeout(300)
+        return resultado
+
+
+class PjudSessionSupremaAsync(_ExtraccionSuprema, PjudSessionAsync):
+    """Consulta Unificada publica, competencia "Corte Suprema" (value 1 de `#competencia`).
+    Confirmado en vivo (2026-11-05): `#conTipoBus` = 0 "Recurso Corte Suprema" (default), `#conCorte`
+    y `#conTipoCausa` deshabilitados; la busqueda es Rol + Ano (`#conRolCausa` / `#conEraCausa`)
+    y devuelve filas en `#dtaTableDetalle` (columnas: lupa / Rol "23414-2026" / Tipo Recurso /
+    Caratulado / Fecha Ingreso / Estado Causa / Corte). El Rol no trae libro (va en el detalle)."""
+
+    BTN_BUSCAR_PUBLICO = "#btnConConsulta"
+    VALOR_COMPETENCIA = "1"
+
+    async def _seleccionar_formulario(self) -> None:
+        page = self._page
+        await self._ensure_rit_tab()
+        await page.select_option("#competencia", self.VALOR_COMPETENCIA)
+        await page.wait_for_timeout(800)
+        await page.select_option("#conTipoBus", "0")
+        await page.wait_for_timeout(400)
+
+    async def _leer_resultados(self) -> list[dict]:
+        return await self._page.evaluate(
+            """() => Array.from(document.querySelectorAll('#dtaTableDetalle tbody tr'))
+                .filter(tr => tr.cells.length > 6)
+                .map((tr, idx) => ({idx, rol: tr.cells[1].textContent.trim(),
+                                    tipo: tr.cells[2].textContent.trim(),
+                                    caratulado: tr.cells[3].textContent.trim()}))"""
+        )
+
+    async def buscar_y_extraer_suprema(self, rol, anio, progreso=None, caratulado: str | None = None) -> dict:
+        """Busca el recurso en la Consulta Unificada y extrae el modal de detalle. Con
+        `caratulado` solo se consideran las filas con ese caratulado exacto (sin acentos /
+        mayusculas / espacios extra). Devuelve {"encontrada": False} si no hay resultados;
+        {"encontrada": False, "ambiguas": [...]} si hay varias filas y no se indico caratulado;
+        o {"encontrada": True, **detalle}."""
+        from api.apelaciones.cortes import clave_texto
+
+        page = self._page
+        self._progreso = progreso
+        logger.info("Buscando recurso de Suprema rol=%s anio=%s caratulado=%r", rol, anio, caratulado)
+        try:
+            await self._cerrar_modales_abiertos()
+            await self._seleccionar_formulario()
+            await page.fill("#conRolCausa", str(rol))
+            await page.fill("#conEraCausa", str(anio))
+            await page.click(self.BTN_BUSCAR_PUBLICO)
+
+            filas: list[dict] = []
+            for espera_ms in (1500, 1500, 2000, 2000, 3000):
+                await page.wait_for_timeout(espera_ms)
+                filas = await self._leer_resultados()
+                if filas:
+                    break
+
+            patron = re.compile(r"^(\d+)\s*-\s*(\d+)$")
+            candidatas = []
+            for f in filas:
+                m = patron.match(f["rol"])
+                if m and int(m.group(1)) == int(rol) and int(m.group(2)) == int(anio):
+                    candidatas.append(f)
+            if candidatas and caratulado:
+                kc = clave_texto(caratulado)
+                exactas = [c for c in candidatas if clave_texto(c["caratulado"]) == kc]
+                if not exactas:
+                    logger.info(
+                        "Suprema rol=%s anio=%s: ninguna fila con caratulado %r (hay: %s)",
+                        rol, anio, caratulado, [c["caratulado"] for c in candidatas],
+                    )
+                candidatas = exactas
+            if not candidatas:
+                return {"encontrada": False}
+            if len(candidatas) > 1:
+                return {"encontrada": False, "ambiguas": [f"{c['tipo']} - {c['caratulado']}" for c in candidatas]}
+            elegida = candidatas[0]
+
+            await page.evaluate(
+                """(idx) => {
+                    const tr = Array.from(document.querySelectorAll('#dtaTableDetalle tbody tr'))
+                        .filter(tr => tr.cells.length > 6)[idx];
+                    const a = tr.querySelector('a.toggle-modal') || tr.querySelector('a,i');
+                    a.click();
+                }""",
+                elegida["idx"],
+            )
+
+            modal_id = None
+            for _ in range(40):
+                await page.wait_for_timeout(500)
+                modal_id = await page.evaluate(JS_MODAL_VISIBLE)
+                if modal_id:
+                    break
+            if not modal_id:
+                return {"encontrada": True, "error": "No se pudo abrir el detalle del recurso"}
+
+            detalle = await self._extraer_detalle_de_modal(modal_id)
+            detalle["tipo_fila"] = elegida["tipo"]
+            return {"encontrada": True, **detalle}
+        finally:
+            self._progreso = None
+            await page.wait_for_timeout(PAUSA_ENTRE_CONSULTAS_MS)
+
+
+class PjudSessionSupremaPrivada(_ExtraccionSuprema, PjudSessionPrivada):
+    """Pestana "Corte Suprema" de Mis Causas (`a[href="#tab1"]`, pane `tab1`).
+
+    Ids tomados del HTML real de Mis Causas (ejemplos/causa familia): `filtroMisCauSup`,
+    `rolMisCauSup`, `anhoMisCauSup`, `estadoRecursoMisCauSup`, `btnConsultaMisCauSup`, modal
+    `modalDetalleMisCauSuprema`; tabla `lupa / Rol / Caratulado / Fecha Ingreso / Estado Causa /
+    Corte / Institucion`. NO validado en vivo con login: el id del modal y el contenido del
+    detalle privado (p. ej. la primera instancia, que sin login es "reservada") pueden diferir."""
+
+    NOMBRE_COMPETENCIA = "Suprema"
+    TAB_COMPETENCIA = "tab1"
+    TAB_SELECTOR = 'a[data-toggle="tab"][href="#tab1"]'
+    PANE_COMPETENCIA = "tab1"
+    CHECK_FILTROS = "filtroMisCauSup"
+    CAMPO_TIPO = None
+    CAMPO_ROL = "rolMisCauSup"
+    CAMPO_ANIO = "anhoMisCauSup"
+    CAMPO_ESTADO = "estadoRecursoMisCauSup"
+    BTN_BUSCAR = "btnConsultaMisCauSup"
+    MODAL_DETALLE = "modalDetalleMisCauSuprema"
+    TIPO_POR_LABEL = True
+
+    MATCH_EXACTO_CELDA = True
+    COL_CARATULADO = 2
+    COL_CORTE = 5
+    caratulado: str | None = None  # lo fija el sincronizador; desambigua por la columna "Caratulado"
+    corte_nombre: str | None = None
+
+    def _texto_fila_privada(self, tipo: str, rol, anio) -> str:
+        return f"{rol}-{anio}"
+
+    async def _libros_ambiguos(self, tipo: str, rol, anio) -> list[str]:
+        """Varias filas con el mismo rol/anio y sin caratulado: no se puede distinguir."""
+        if self.caratulado:
+            return []
+        filas = await self._page.evaluate(
+            """([paneId, objetivo]) => {
+                const norm = s => (s || '').replace(/\\s+/g, '').toUpperCase();
+                return Array.from(document.querySelectorAll('#' + paneId + ' tr'))
+                    .filter(tr => tr.cells.length > 6 && norm(tr.cells[1].textContent) === norm(objetivo))
+                    .map(tr => tr.cells[2].textContent.trim());
+            }""",
+            [self.PANE_COMPETENCIA, self._texto_fila_privada("", rol, anio)],
+        )
+        return filas if len(filas) > 1 else []

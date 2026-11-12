@@ -14,6 +14,7 @@ from api.db.models.familia import CausaFamilia, DocumentoFamilia
 from api.db.models.laboral import CausaLaboral, DocumentoLaboral
 from api.db.models.apelaciones import CausaApelaciones, DocumentoApelaciones
 from api.db.models.penal import CausaPenal, DocumentoPenal
+from api.db.models.suprema import CausaSuprema, DocumentoSuprema
 from api.db.session_async import get_session
 
 _MODELO_POR_COMPETENCIA = {
@@ -23,6 +24,7 @@ _MODELO_POR_COMPETENCIA = {
     "cobranza": CausaCobranza,
     "penal": CausaPenal,
     "apelaciones": CausaApelaciones,
+    "suprema": CausaSuprema,
 }
 
 
@@ -394,6 +396,32 @@ async def _resolver_y_servir_apelaciones(session: AsyncSession, causa_id: str, n
     return FileResponse(documento.ruta_archivo, media_type=media_type, filename=nombre_con_ext)
 
 
+async def _resolver_y_servir_suprema(session: AsyncSession, causa_id: str, nombre_con_ext: str) -> FileResponse:
+    # Los documentos de Suprema mezclan pdf/doc/docx igual que Apelaciones.
+    nombre_archivo, ext = os.path.splitext(nombre_con_ext)
+    media_type = _MIME_DOCUMENTOS_MIXTOS.get(ext.lower())
+    if media_type is None:
+        raise HTTPException(status_code=404, detail="No encontrado")
+
+    try:
+        cid = uuid.UUID(causa_id)
+    except (ValueError, AttributeError):
+        raise HTTPException(status_code=404, detail="No encontrado")
+
+    documento = (
+        await session.execute(
+            select(DocumentoSuprema).where(
+                DocumentoSuprema.causa_suprema_id == cid,
+                DocumentoSuprema.nombre_archivo == nombre_archivo,
+            )
+        )
+    ).scalar_one_or_none()
+    if documento is None:
+        raise HTTPException(status_code=404, detail="No encontrado")
+
+    return FileResponse(documento.ruta_archivo, media_type=media_type, filename=nombre_con_ext)
+
+
 async def _resolver_y_servir_imagen_apelaciones(session: AsyncSession, causa_id: str, nombre_con_ext: str) -> FileResponse:
     nombre, ext = os.path.splitext(nombre_con_ext)
     media_type = _MIME_POR_EXTENSION.get(ext.lower())
@@ -500,6 +528,11 @@ async def documento_cobranza(causa_id: str, nombre_archivo: str, session: AsyncS
 @router.get("/penal/{causa_id}/{nombre_archivo}")
 async def documento_penal(causa_id: str, nombre_archivo: str, session: AsyncSession = Depends(get_session)):
     return await _resolver_y_servir_penal(session, causa_id, nombre_archivo)
+
+
+@router.get("/suprema/{causa_id}/{nombre_archivo}")
+async def documento_suprema(causa_id: str, nombre_archivo: str, session: AsyncSession = Depends(get_session)):
+    return await _resolver_y_servir_suprema(session, causa_id, nombre_archivo)
 
 
 @router.get("/apelaciones/{causa_id}/{nombre_archivo}")
