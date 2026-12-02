@@ -62,6 +62,8 @@ INDEX_PRIVADO_URL = "https://oficinajudicialvirtual.pjud.cl/indexN.php"
 COMPETENCIAS = {"civil": "3", "laboral": "4", "penal": "5", "cobranza": "6"}
 
 PAUSA_ENTRE_CONSULTAS_MS = 4000
+# Espera maxima a que Mis Causas devuelva la tabla de resultados tras Buscar.
+TIMEOUT_RESULTADOS_MIS_CAUSAS_MS = 45_000
 # Espera maxima a que cargue el detalle de una causa en Mis Causas.
 TIMEOUT_DETALLE_PRIVADA_MS = 120_000
 
@@ -1380,24 +1382,44 @@ class PjudSessionPrivada(_PjudModalScraper):
 
     async def _activar_filtros(self) -> None:
         page = self._page
-        # El checkbox de filtros (data-toggle="collapse") queda fuera de viewport; se
-        # activa por JS si no esta ya marcado.
+        # La pestana carga su lista por defecto por AJAX y, al terminar, vuelve a pintar el
+        # panel y desmarca el check de Filtros: si el click cae antes, el campo Rol queda
+        # oculto y el `fill` falla. Se espera esa carga inicial y se verifica que el panel
+        # quede abierto, reintentando.
         try:
-            ya = await page.evaluate(
-                """(checkId) => {
-                    const c = document.getElementById(checkId);
-                    if (!c) return null;
-                    if (!c.checked) c.click();
-                    return true;
-                }""",
-                self.CHECK_FILTROS,
+            await page.wait_for_function(
+                "(p) => document.querySelectorAll('#' + p + ' tbody tr').length > 0",
+                arg=self.PANE_COMPETENCIA, timeout=30000,
             )
-            if ya is None:
-                logger.warning(
-                    "No se encontro el check #%s en la pestana %s", self.CHECK_FILTROS, self.NOMBRE_COMPETENCIA
-                )
         except Exception:
-            logger.exception("Error al activar el check de filtros")
+            logger.warning("Mis Causas (%s): la lista inicial no cargo en 30 s", self.NOMBRE_COMPETENCIA)
+        for intento in range(5):
+            # El checkbox de filtros (data-toggle="collapse") queda fuera de viewport; se
+            # activa por JS si no esta ya marcado.
+            try:
+                ya = await page.evaluate(
+                    """(checkId) => {
+                        const c = document.getElementById(checkId);
+                        if (!c) return null;
+                        if (!c.checked) c.click();
+                        return true;
+                    }""",
+                    self.CHECK_FILTROS,
+                )
+                if ya is None:
+                    logger.warning(
+                        "No se encontro el check #%s en la pestana %s", self.CHECK_FILTROS, self.NOMBRE_COMPETENCIA
+                    )
+                    break
+            except Exception:
+                logger.exception("Error al activar el check de filtros")
+                break
+            await page.wait_for_timeout(1500)
+            try:
+                await page.wait_for_selector(f"#{self.CAMPO_ROL}", state="visible", timeout=3000)
+                return
+            except Exception:
+                logger.info("Panel de filtros aun cerrado (intento %d); se reintenta", intento + 1)
         await page.wait_for_timeout(1200)
 
     async def _filtrar_mis_causas(self, tipo: str, rol, anio) -> None:
@@ -1434,8 +1456,33 @@ class PjudSessionPrivada(_PjudModalScraper):
         except Exception:
             pass
 
+        # La tabla se llena por AJAX y PJUD tarda mucho mas que una espera fija: tras Buscar
+        # primero muestra la lista completa SIN filtrar (miles de causas) y varios segundos
+        # despues el resultado filtrado (o "No existen causas por el valor ingresado"). Con
+        # una espera fija se leia la lista completa o una tabla vacia y la causa salia "no
+        # encontrada" aunque estuviera en Mis Causas. Se espera a que TODAS las filas de
+        # datos contengan el rol buscado, o al mensaje de "no existen".
+        pane = self.PANE_COMPETENCIA
         await page.click(f"#{self.BTN_BUSCAR}")
-        await page.wait_for_timeout(3500)
+        try:
+            await page.wait_for_function(
+                """([p, rol]) => {
+                    const filas = Array.from(document.querySelectorAll('#' + p + ' tbody tr'))
+                        .map(tr => (tr.innerText || '').replace(/\\s+/g, ' ').trim())
+                        .filter(t => t && !/^Total de registros/i.test(t));
+                    if (!filas.length) return false;
+                    if (filas.some(t => /No existen causas/i.test(t))) return true;
+                    return filas.every(t => t.includes(rol));
+                }""",
+                arg=[pane, str(rol)],
+                timeout=TIMEOUT_RESULTADOS_MIS_CAUSAS_MS,
+            )
+        except Exception:
+            logger.warning(
+                "Mis Causas (%s): la tabla no cambio tras %d s; se lee como esta",
+                self.NOMBRE_COMPETENCIA, TIMEOUT_RESULTADOS_MIS_CAUSAS_MS // 1000,
+            )
+        await page.wait_for_timeout(1500)
 
     # Apelaciones: la celda "Rol" de Mis Causas es solo "261-2026" (sin libro), asi que se
     # compara la celda completa en vez de buscar el texto dentro de ella.
