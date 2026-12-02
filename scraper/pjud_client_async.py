@@ -536,7 +536,16 @@ class _PjudModalScraper:
             # segunda <td> vacia junto al icono real -- el selector calza con 2 elementos
             # y `page.click` (modo strict de Playwright) tira excepcion, dejando el popup
             # sin abrir. CONFIRMADO en vivo (2026-09-28).
-            await page.locator(f'#{modal_id} a[href="{target}"]').first.click()
+            # Un popup anterior que no se cerro (p. ej. "Informacion de Receptor") tapa el
+            # icono y cada click esperaba 30 s a fallar: se cierra antes y el click tiene
+            # un plazo corto, con alternativa por JS.
+            await self._cerrar_submodales_abiertos(modal_id)
+            enlace = page.locator(f'#{modal_id} a[href="{target}"]').first
+            try:
+                await enlace.click(timeout=8000)
+            except Exception:
+                await self._cerrar_submodales_abiertos(modal_id, forzar=True)
+                await enlace.evaluate("el => el.click()", timeout=5000)
         except Exception:
             logger.warning("No se pudo abrir el sub-modal %s", target)
             return None
@@ -558,7 +567,42 @@ class _PjudModalScraper:
             sub_id,
         )
         await page.wait_for_timeout(300)
+        await self._cerrar_submodales_abiertos(modal_id)
         return tablas[0] if tablas else {"headers": [], "filas": []}
+
+    async def _cerrar_submodales_abiertos(self, modal_id: str, forzar: bool = False) -> None:
+        """Cierra los popups abiertos distintos del modal principal `modal_id` y espera a que
+        dejen de estar visibles; con `forzar`, o si no se cierran, los oculta por JS."""
+        page = self._page
+        try:
+            await page.evaluate(
+                """(principal) => document.querySelectorAll('.modal.in').forEach(m => {
+                    if (m.id === principal) return;
+                    const c = m.querySelector('.close, button.close, [data-dismiss="modal"]');
+                    if (c) c.click();
+                })""",
+                modal_id,
+            )
+            try:
+                await page.wait_for_function(
+                    "(principal) => !Array.from(document.querySelectorAll('.modal.in')).some(m => m.id !== principal)",
+                    arg=modal_id, timeout=1500 if not forzar else 300,
+                )
+            except Exception:
+                await page.evaluate(
+                    """(principal) => {
+                        document.querySelectorAll('.modal.in').forEach(m => {
+                            if (m.id === principal) return;
+                            m.classList.remove('in'); m.style.display = 'none';
+                        });
+                        document.querySelectorAll('.modal-backdrop').forEach(b => {
+                            if (!document.querySelector('.modal.in')) b.remove();
+                        });
+                    }""",
+                    modal_id,
+                )
+        except Exception:
+            pass
 
     async def _procesar_submodal_con_descarga_click(
         self, modal_id: str, target: str, pausa_entre_clicks_ms: int = 2500
@@ -1397,14 +1441,26 @@ class PjudSessionPrivada(_PjudModalScraper):
             # El checkbox de filtros (data-toggle="collapse") queda fuera de viewport; se
             # activa por JS si no esta ya marcado.
             try:
+                # Intento 1: click solo si esta desmarcado. Desde el 2o: si el check figura
+                # marcado pero el panel sigue colapsado (estado inconsistente tras el
+                # re-pintado), se alterna (desmarcar y marcar). Ultimo intento: se abre el
+                # panel por JS.
                 ya = await page.evaluate(
-                    """(checkId) => {
+                    """([checkId, rolId, intento]) => {
                         const c = document.getElementById(checkId);
                         if (!c) return null;
-                        if (!c.checked) c.click();
+                        const visible = e => !!e && !!(e.offsetWidth || e.offsetHeight || e.getClientRects().length);
+                        const rol = document.getElementById(rolId);
+                        if (visible(rol)) return true;
+                        if (!c.checked) { c.click(); }
+                        else if (intento >= 1) { c.click(); setTimeout(() => { if (!c.checked) c.click(); }, 400); }
+                        if (intento >= 3 && rol) {
+                            const panel = rol.closest('.collapse');
+                            if (panel) { panel.classList.add('in'); panel.style.height = 'auto'; panel.style.display = 'block'; }
+                        }
                         return true;
                     }""",
-                    self.CHECK_FILTROS,
+                    [self.CHECK_FILTROS, self.CAMPO_ROL, intento],
                 )
                 if ya is None:
                     logger.warning(
