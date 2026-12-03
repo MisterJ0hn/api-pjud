@@ -1499,6 +1499,31 @@ class PjudSessionPrivada(_PjudModalScraper):
         await self._ir_a_mis_causas()
         await self._activar_filtros()
 
+        # El repintado AJAX de la lista puede colapsar el panel DESPUES de que
+        # `_activar_filtros` lo vio abierto (el campo Rol queda oculto y `select_option` /
+        # `fill` esperan 30 s para fallar). Se verifica y se reabre antes de rellenar.
+        for _ in range(3):
+            try:
+                await page.wait_for_selector(f"#{self.CAMPO_ROL}", state="visible", timeout=2000)
+                break
+            except Exception:
+                logger.warning(
+                    "Mis Causas (%s): panel de filtros cerrado antes de rellenar; se reabre",
+                    self.NOMBRE_COMPETENCIA,
+                )
+                await self._activar_filtros()
+        else:
+            # Ultimo recurso: forzar el panel abierto por CSS.
+            await page.evaluate(
+                """(rolId) => {
+                    const rol = document.getElementById(rolId);
+                    const panel = rol && rol.closest('.collapse');
+                    if (panel) { panel.classList.add('in'); panel.style.height = 'auto'; panel.style.display = 'block'; }
+                }""",
+                self.CAMPO_ROL,
+            )
+            await page.wait_for_timeout(500)
+
         try:
             if not self.CAMPO_TIPO:
                 pass  # Apelaciones: Mis Causas no filtra por libro
