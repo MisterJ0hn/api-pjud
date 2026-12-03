@@ -1055,7 +1055,18 @@ class PjudSessionAsync(_PjudModalScraper):
             except PlaywrightTimeoutError:
                 pass
             if await page.query_selector('a[href="#busRit"]') is None:
-                logger.warning("Consulta Unificada no cargada (url=%s); se recarga", page.url)
+                try:
+                    titulo = await page.title()
+                    cuerpo = (await page.evaluate(
+                        "() => (document.body ? document.body.innerText : '').slice(0, 300)"
+                    )).replace("\n", " | ")
+                except Exception:
+                    titulo, cuerpo = "?", "?"
+                logger.warning(
+                    "Consulta Unificada no cargada (url=%s, title=%r, texto=%r); se recarga",
+                    page.url, titulo, cuerpo,
+                )
+                await self._guardar_diagnostico_formulario("consulta-no-cargada")
                 await self._cargar_consulta_unificada()
                 try:
                     await page.wait_for_selector('a[href="#busRit"]', state="attached", timeout=30000)

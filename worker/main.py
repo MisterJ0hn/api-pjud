@@ -405,16 +405,38 @@ async def _recrear_sesion_publica(sesion_pjud: PjudSessionAsync) -> PjudSessionA
         await asyncio.wait_for(sesion_pjud.cerrar(), CIERRE_SESION_TIMEOUT_S)
     except Exception:
         logger.exception("No se pudo cerrar la sesion publica tras el timeout; se abre una nueva igual")
-    nueva = PjudSessionAsync(headless=settings.playwright_headless)
-    await nueva.iniciar()
-    return nueva
+    return await _iniciar_sesion_con_backoff()
+
+
+async def _iniciar_sesion_con_backoff() -> PjudSessionAsync:
+    """Abre la sesion publica; si PJUD no entrega la Consulta Unificada (bloqueo, pagina
+    de error) NO se deja morir el proceso -- con `restart: unless-stopped` eso se vuelve un
+    bucle de reinicios que golpea al sitio sin pausa y agrava un bloqueo. Se reintenta con
+    espera creciente (30 s, 60 s ... tope 15 min), cerrando el navegador de cada intento."""
+    espera = 30
+    intento = 0
+    while True:
+        intento += 1
+        sesion = PjudSessionAsync(headless=settings.playwright_headless)
+        try:
+            await sesion.iniciar()
+            return sesion
+        except Exception:
+            logger.exception(
+                "No se pudo iniciar la sesion publica (intento %d); se reintenta en %d s", intento, espera
+            )
+            try:
+                await asyncio.wait_for(sesion.cerrar(), CIERRE_SESION_TIMEOUT_S)
+            except Exception:
+                pass
+            await asyncio.sleep(espera)
+            espera = min(espera * 2, 900)
 
 
 async def run() -> None:
     await _barrer_jobs_huerfanos()
 
-    sesion_pjud = PjudSessionAsync(headless=settings.playwright_headless)
-    await sesion_pjud.iniciar()
+    sesion_pjud = await _iniciar_sesion_con_backoff()
     logger.info("Worker de sincronizacion iniciado (headless=%s)", settings.playwright_headless)
 
     tarea_callbacks = asyncio.create_task(run_callbacks())
