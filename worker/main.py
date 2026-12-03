@@ -8,7 +8,9 @@ Uso: python -m worker.main
 
 import asyncio
 import functools
+import os
 import random
+import time
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select, update
@@ -67,6 +69,15 @@ MAX_INTENTOS = 2
 # menor que `sync_lock_timeout_minutes` (15) para cerrarse antes de que expire el lock.
 JOB_TIMEOUT_S = 12 * 60
 CIERRE_SESION_TIMEOUT_S = 30
+# Enfriamiento tras no poder abrir la Consulta Unificada (p. ej. el WAF de PJUD rechaza la
+# IP): el worker deja de tomar jobs y NO vuelve a tocar el sitio hasta que pase. Crece al
+# doble con cada fallo seguido (5 min, 10, 20, 30 tope) y se reinicia al lograr abrirla.
+ENFRIAMIENTO_INICIAL_S = 5 * 60
+ENFRIAMIENTO_MAX_S = 30 * 60
+# Interruptor de pausa sin reiniciar el worker: si existe este archivo (en el volumen de
+# logs, visible desde `docker compose exec worker`), no se toma ningun job ni se abre el
+# navegador. `touch /data/logs/pausa` pausa; `rm /data/logs/pausa` reanuda.
+ARCHIVO_PAUSA = "pausa"
 
 # `mensaje_error` del callback cuando falla el login en PJUD / cuando es cualquier otra falla.
 MENSAJE_ERROR_LOGIN = "Fallo al ingresar con clave de usuario a pjud"
@@ -217,7 +228,7 @@ SINCRONIZADORES = {
 
 
 async def _sincronizar_publica_luego_privada(
-    session, sesion_pjud, job: SyncJob, causa, competencia: str, privada: bool, progreso, abiertas: dict
+    session, compartida: "SesionCompartida", job: SyncJob, causa, competencia: str, privada: bool, progreso, abiertas: dict
 ) -> str:
     """Busca primero en la Consulta Unificada (publica). Solo si la causa no aparece ahi
     y el job trae credenciales, cae a "Mis Causas" (login). Sin credenciales, una causa no
@@ -226,6 +237,7 @@ async def _sincronizar_publica_luego_privada(
     clase_publica = SESIONES_PUBLICAS[competencia]
     try:
         if clase_publica is None:
+            sesion_pjud = await compartida.obtener()
             await sincronizar(session, sesion_pjud, causa, progreso=progreso)
         else:
             sesion_publica = clase_publica(headless=settings.playwright_headless)
@@ -271,7 +283,7 @@ async def _sincronizar_publica_luego_privada(
     return VISIBILIDAD_PRIVADA
 
 
-async def _procesar_job(sesion_pjud: PjudSessionAsync, job_id: int) -> None:
+async def _procesar_job(compartida: "SesionCompartida", job_id: int) -> None:
     async with AsyncSessionLocal() as session:
         job = await session.get(SyncJob, job_id)
         competencia = _competencia_job(job)
@@ -304,7 +316,7 @@ async def _procesar_job(sesion_pjud: PjudSessionAsync, job_id: int) -> None:
                 visibilidad = VISIBILIDAD_PRIVADA
             else:
                 visibilidad = await _sincronizar_publica_luego_privada(
-                    session, sesion_pjud, job, causa, competencia, privada, progreso, sesiones_abiertas
+                    session, compartida, job, causa, competencia, privada, progreso, sesiones_abiertas
                 )
 
             causa.estado_sync = "Completo"
@@ -398,65 +410,118 @@ async def _marcar_job_timeout(job_id: int) -> None:
         await session.commit()
 
 
-async def _recrear_sesion_publica(sesion_pjud: PjudSessionAsync) -> PjudSessionAsync:
-    """Tras un timeout el navegador compartido puede haber quedado congelado: se cierra (con
-    plazo, por si el cierre tambien se cuelga) y se abre uno nuevo."""
-    try:
-        await asyncio.wait_for(sesion_pjud.cerrar(), CIERRE_SESION_TIMEOUT_S)
-    except Exception:
-        logger.exception("No se pudo cerrar la sesion publica tras el timeout; se abre una nueva igual")
-    return await _iniciar_sesion_con_backoff()
+class SesionCompartida:
+    """Sesion publica de larga duracion (solo la usan los jobs civiles), abierta de forma
+    perezosa: el navegador no se abre al arrancar el worker sino al llegar el primer job que
+    la necesita. Asi, si PJUD rechaza la IP, el worker arranca igual, no se cae ni entra en un
+    bucle de reinicios, y el fallo cae en el manejo normal de errores del job. Tras un fallo
+    al abrirla queda en enfriamiento (`en_enfriamiento`) para no seguir golpeando al sitio."""
 
+    def __init__(self) -> None:
+        self._sesion: PjudSessionAsync | None = None
+        self._fallos = 0
+        self._enfriar_hasta = 0.0
 
-async def _iniciar_sesion_con_backoff() -> PjudSessionAsync:
-    """Abre la sesion publica; si PJUD no entrega la Consulta Unificada (bloqueo, pagina
-    de error) NO se deja morir el proceso -- con `restart: unless-stopped` eso se vuelve un
-    bucle de reinicios que golpea al sitio sin pausa y agrava un bloqueo. Se reintenta con
-    espera creciente (30 s, 60 s ... tope 15 min), cerrando el navegador de cada intento."""
-    espera = 30
-    intento = 0
-    while True:
-        intento += 1
+    @property
+    def abierta(self) -> bool:
+        return self._sesion is not None
+
+    def segundos_de_enfriamiento(self) -> int:
+        return max(0, int(self._enfriar_hasta - time.monotonic()))
+
+    async def obtener(self) -> PjudSessionAsync:
+        if self._sesion is not None:
+            return self._sesion
         sesion = PjudSessionAsync(headless=settings.playwright_headless)
         try:
             await sesion.iniciar()
-            return sesion
         except Exception:
-            logger.exception(
-                "No se pudo iniciar la sesion publica (intento %d); se reintenta en %d s", intento, espera
+            await self._cerrar_silencioso(sesion)
+            self._fallos += 1
+            espera = min(ENFRIAMIENTO_INICIAL_S * 2 ** (self._fallos - 1), ENFRIAMIENTO_MAX_S)
+            self._enfriar_hasta = time.monotonic() + espera
+            logger.error(
+                "No se pudo abrir la Consulta Unificada (fallo %d seguido); el worker no tomara "
+                "jobs durante %d s para no insistir contra PJUD", self._fallos, espera
             )
-            try:
-                await asyncio.wait_for(sesion.cerrar(), CIERRE_SESION_TIMEOUT_S)
-            except Exception:
-                pass
-            await asyncio.sleep(espera)
-            espera = min(espera * 2, 900)
+            raise
+        self._fallos = 0
+        self._enfriar_hasta = 0.0
+        self._sesion = sesion
+        return sesion
+
+    async def cerrar(self) -> None:
+        sesion, self._sesion = self._sesion, None
+        if sesion is not None:
+            await self._cerrar_silencioso(sesion)
+
+    @staticmethod
+    async def _cerrar_silencioso(sesion: PjudSessionAsync) -> None:
+        """Cierra con plazo, por si el cierre tambien se cuelga. Nunca propaga."""
+        try:
+            await asyncio.wait_for(sesion.cerrar(), CIERRE_SESION_TIMEOUT_S)
+        except Exception:
+            logger.exception("No se pudo cerrar la sesion publica")
+
+
+def _pausado() -> bool:
+    return os.path.exists(os.path.join(settings.log_dir, ARCHIVO_PAUSA))
 
 
 async def run() -> None:
     await _barrer_jobs_huerfanos()
 
-    sesion_pjud = await _iniciar_sesion_con_backoff()
-    logger.info("Worker de sincronizacion iniciado (headless=%s)", settings.playwright_headless)
+    compartida = SesionCompartida()
+    logger.info(
+        "Worker de sincronizacion iniciado (headless=%s); la sesion publica se abre con el primer job",
+        settings.playwright_headless,
+    )
 
     tarea_callbacks = asyncio.create_task(run_callbacks())
+    pausa_avisada = False
+    enfriamiento_avisado = False
     try:
         while True:
+            if _pausado():
+                if not pausa_avisada:
+                    logger.warning(
+                        "Worker en PAUSA (existe %s): no se toman jobs ni se toca PJUD",
+                        os.path.join(settings.log_dir, ARCHIVO_PAUSA),
+                    )
+                    pausa_avisada = True
+                    # El navegador compartido no tiene por que seguir abierto mientras dura la pausa.
+                    await compartida.cerrar()
+                await asyncio.sleep(POLL_INTERVAL_S)
+                continue
+            if pausa_avisada:
+                logger.info("Pausa levantada; el worker retoma la cola")
+                pausa_avisada = False
+
+            restante = compartida.segundos_de_enfriamiento()
+            if restante > 0:
+                if not enfriamiento_avisado:
+                    logger.warning("Worker en enfriamiento: sin tomar jobs por %d s mas", restante)
+                    enfriamiento_avisado = True
+                await asyncio.sleep(min(POLL_INTERVAL_S, restante))
+                continue
+            enfriamiento_avisado = False
+
             job_id = await _tomar_siguiente_job()
             if job_id is None:
                 await asyncio.sleep(POLL_INTERVAL_S)
                 continue
 
             try:
-                await asyncio.wait_for(_procesar_job(sesion_pjud, job_id), JOB_TIMEOUT_S)
+                await asyncio.wait_for(_procesar_job(compartida, job_id), JOB_TIMEOUT_S)
             except asyncio.TimeoutError:
                 logger.error("Job %s excedio %d s; se marca en error y se reinicia el navegador", job_id, JOB_TIMEOUT_S)
                 await _marcar_job_timeout(job_id)
-                sesion_pjud = await _recrear_sesion_publica(sesion_pjud)
+                # Perezoso: se reabre solo cuando otro job lo pida.
+                await compartida.cerrar()
             await asyncio.sleep(PACING_ENTRE_JOBS_S + random.uniform(0, 2))
     finally:
         tarea_callbacks.cancel()
-        await sesion_pjud.cerrar()
+        await compartida.cerrar()
 
 
 if __name__ == "__main__":
