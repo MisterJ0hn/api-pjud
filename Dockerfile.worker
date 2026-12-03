@@ -8,7 +8,7 @@ WORKDIR /app
 # xvfb: el sitio del PJUD detecta y bloquea navegadores headless, asi que el worker
 # corre Chromium en modo "headed" (PLAYWRIGHT_HEADLESS=False) contra un framebuffer
 # virtual -- no hay display real en el servidor.
-RUN apt-get update && apt-get install -y --no-install-recommends xvfb \
+RUN apt-get update && apt-get install -y --no-install-recommends xvfb tzdata \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements-api.txt .

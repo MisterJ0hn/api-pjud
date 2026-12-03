@@ -62,6 +62,11 @@ logger = configurar_logger("pjud.worker", "worker.log")
 POLL_INTERVAL_S = 5
 PACING_ENTRE_JOBS_S = 7
 MAX_INTENTOS = 2
+# Tiempo maximo de un job. Sin esto, un job colgado (navegador congelado, popup que no
+# cierra, sitio que no responde) bloqueaba TODA la cola hasta reiniciar el worker. Debe ser
+# menor que `sync_lock_timeout_minutes` (15) para cerrarse antes de que expire el lock.
+JOB_TIMEOUT_S = 12 * 60
+CIERRE_SESION_TIMEOUT_S = 30
 
 # `mensaje_error` del callback cuando falla el login en PJUD / cuando es cualquier otra falla.
 MENSAJE_ERROR_LOGIN = "Fallo al ingresar con clave de usuario a pjud"
@@ -364,9 +369,45 @@ async def _procesar_job(sesion_pjud: PjudSessionAsync, job_id: int) -> None:
             sesion_privada = sesion_privada or sesiones_abiertas.get("privada")
             if sesion_privada is not None:
                 try:
-                    await sesion_privada.cerrar()
+                    await asyncio.wait_for(sesion_privada.cerrar(), CIERRE_SESION_TIMEOUT_S)
                 except Exception:
                     logger.exception("Error al cerrar la sesion privada del job %s", job_id)
+
+
+async def _marcar_job_timeout(job_id: int) -> None:
+    """Deja el job (y su causa) en error tras agotar `JOB_TIMEOUT_S`, libera las credenciales
+    y avisa al callback, para que la cola siga y el cliente no espere para siempre."""
+    mensaje = f"Tiempo maximo excedido ({JOB_TIMEOUT_S // 60} min): la sincronizacion quedo colgada"
+    async with AsyncSessionLocal() as session:
+        job = await session.get(SyncJob, job_id)
+        if job is None or job.estado != "en_progreso":
+            return
+        competencia = _competencia_job(job)
+        modelo = COMPETENCIA_MODELO[competencia]
+        causa_id = _causa_id_job(job, competencia)
+        causa = await session.get(modelo, causa_id)
+        job.estado = "error"
+        job.error_mensaje = mensaje
+        job.finalizado_en = datetime.now(timezone.utc)
+        _limpiar_credenciales(job)
+        preparar_callback(job, MENSAJE_ERROR_GENERICO)
+        if causa is not None:
+            causa.estado_sync = "Error"
+            causa.ultimo_error = mensaje
+        await session.execute(update(modelo).where(modelo.id == causa_id).values(sync_detalle=None))
+        await session.commit()
+
+
+async def _recrear_sesion_publica(sesion_pjud: PjudSessionAsync) -> PjudSessionAsync:
+    """Tras un timeout el navegador compartido puede haber quedado congelado: se cierra (con
+    plazo, por si el cierre tambien se cuelga) y se abre uno nuevo."""
+    try:
+        await asyncio.wait_for(sesion_pjud.cerrar(), CIERRE_SESION_TIMEOUT_S)
+    except Exception:
+        logger.exception("No se pudo cerrar la sesion publica tras el timeout; se abre una nueva igual")
+    nueva = PjudSessionAsync(headless=settings.playwright_headless)
+    await nueva.iniciar()
+    return nueva
 
 
 async def run() -> None:
@@ -384,7 +425,12 @@ async def run() -> None:
                 await asyncio.sleep(POLL_INTERVAL_S)
                 continue
 
-            await _procesar_job(sesion_pjud, job_id)
+            try:
+                await asyncio.wait_for(_procesar_job(sesion_pjud, job_id), JOB_TIMEOUT_S)
+            except asyncio.TimeoutError:
+                logger.error("Job %s excedio %d s; se marca en error y se reinicia el navegador", job_id, JOB_TIMEOUT_S)
+                await _marcar_job_timeout(job_id)
+                sesion_pjud = await _recrear_sesion_publica(sesion_pjud)
             await asyncio.sleep(PACING_ENTRE_JOBS_S + random.uniform(0, 2))
     finally:
         tarea_callbacks.cancel()
