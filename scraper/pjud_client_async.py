@@ -1058,6 +1058,20 @@ class PjudSessionAsync(_PjudModalScraper):
                 })"""
             )
             await self._page.wait_for_timeout(300)
+            # Si tras cerrar quedan modales abiertos o backdrops huerfanos (p. ej. un
+            # `.modal-backdrop.modal-stack` de una busqueda previa que fallo), interceptan
+            # los clicks del formulario y `page.click` agota 30 s. Se fuerza la limpieza.
+            await self._page.evaluate(
+                """() => {
+                    document.querySelectorAll('.modal.in').forEach(m => {
+                        m.classList.remove('in'); m.style.display = 'none';
+                        m.setAttribute('aria-hidden', 'true');
+                    });
+                    document.querySelectorAll('.modal-backdrop').forEach(b => b.remove());
+                    document.body.classList.remove('modal-open');
+                    document.body.style.paddingRight = '';
+                }"""
+            )
         except Exception:
             pass
 
