@@ -64,6 +64,10 @@ COMPETENCIAS = {"civil": "3", "laboral": "4", "penal": "5", "cobranza": "6"}
 PAUSA_ENTRE_CONSULTAS_MS = 4000
 # Espera maxima a que Mis Causas devuelva la tabla de resultados tras Buscar.
 TIMEOUT_RESULTADOS_MIS_CAUSAS_MS = 45_000
+# Espera maxima a la respuesta de la busqueda por RIT en la Consulta Unificada, y a que
+# el AJAX de `#conTipoCausa` (cmbTipos.php) traiga los tipos; ambos llegaron a tardar 9-14 s.
+TIMEOUT_BUSQUEDA_PUBLICA_MS = 90_000
+TIMEOUT_TIPOS_CAUSA_MS = 45_000
 # Espera maxima a que cargue el detalle de una causa en Mis Causas.
 TIMEOUT_DETALLE_PRIVADA_MS = 120_000
 
@@ -1040,9 +1044,24 @@ class PjudSessionAsync(_PjudModalScraper):
             # formulario de la Consulta Unificada (sesion vencida, redireccion, pagina de
             # error) la pestana `#busRit` ni siquiera existe y `click` esperaria 30 s
             # para fallar. En ese caso se recarga el formulario antes de seguir.
+            # PJUD puede tardar ~10 s o mas en pintar el formulario tras `domcontentloaded`
+            # (medido hoy): se le da tiempo antes de darlo por no cargado, para no recargar
+            # ni hacer click en una pestana que aun no existe.
+            try:
+                await page.wait_for_selector('a[href="#busRit"]', state="attached", timeout=30000)
+            except PlaywrightTimeoutError:
+                pass
             if await page.query_selector('a[href="#busRit"]') is None:
                 logger.warning("Consulta Unificada no cargada (url=%s); se recarga", page.url)
                 await self._cargar_consulta_unificada()
+                try:
+                    await page.wait_for_selector('a[href="#busRit"]', state="attached", timeout=30000)
+                except PlaywrightTimeoutError:
+                    pass
+            try:
+                await page.wait_for_selector("#competencia", state="visible", timeout=15000)
+            except PlaywrightTimeoutError:
+                pass
             if not await page.is_visible("#competencia"):
                 await page.click('a[href="#busRit"]', timeout=15000)
         await page.wait_for_selector("#competencia", state="visible", timeout=60000)
@@ -1125,7 +1144,8 @@ class PjudSessionAsync(_PjudModalScraper):
             logger.exception("No se pudo guardar el diagnostico de 'no encontrada'")
 
     async def _esperar_opcion_tipo_causa(
-        self, valor: str, tipo: str, competencia: str, corte: str, tribunal: str, timeout_ms: int = 10000
+        self, valor: str, tipo: str, competencia: str, corte: str, tribunal: str,
+        timeout_ms: int = TIMEOUT_TIPOS_CAUSA_MS,
     ) -> None:
         """`#conTipoCausa` se rellena por AJAX al elegir el tribunal (y solo trae los tipos
         que ese tribunal ofrece). Espera a que aparezca la opcion pedida; si no aparece,
@@ -1145,6 +1165,33 @@ class PjudSessionAsync(_PjudModalScraper):
                 f"El tipo de causa {tipo!r} (valor {valor!r}) no esta entre las opciones de "
                 f"#conTipoCausa para competencia={competencia}, corte={corte}, tribunal={tribunal}: {opciones}"
             ) from None
+
+    async def _esperar_respuesta_busqueda_publica(self, timeout_ms: int = TIMEOUT_BUSQUEDA_PUBLICA_MS) -> None:
+        """Espera a que PJUD responda la busqueda por RIT: aparecen filas en `#verDetalle`
+        o el indicador `#loadPre` se oculta (el POST a consultaRit*.php termino). PJUD
+        puede tardar 15 s o mas (medido con C-583-2019: 14 s), bastante mas que las
+        esperas fijas de antes, que daban 'no encontrada' con la respuesta aun en vuelo."""
+        try:
+            await self._page.wait_for_function(
+                """(minMs) => {
+                    const t0 = window.__busqIni = window.__busqIni || performance.now();
+                    const filas = document.querySelectorAll('#verDetalle tr').length;
+                    if (filas) return true;
+                    const l = document.getElementById('loadPre');
+                    const cargando = l && getComputedStyle(l).display !== 'none';
+                    return !cargando && performance.now() - t0 > minMs;
+                }""",
+                arg=2500,
+                timeout=timeout_ms,
+                polling=500,
+            )
+        except PlaywrightTimeoutError:
+            logger.warning("PJUD no respondio la busqueda en %d s; se lee la tabla como esta", timeout_ms // 1000)
+        finally:
+            try:
+                await self._page.evaluate("() => { delete window.__busqIni; }")
+            except Exception:
+                pass
 
     async def buscar_y_extraer(
         self, competencia: str, corte: str, tribunal: str, tipo: str, rol, anio, progreso=None
@@ -1170,7 +1217,14 @@ class PjudSessionAsync(_PjudModalScraper):
             await page.select_option("#conTipoCausa", valor_tipo)
             await page.fill("#conRolCausa", str(rol))
             await page.fill("#conEraCausa", str(anio))
+            # La tabla conserva las filas de la busqueda anterior (visto con C-2796-2016
+            # quedando en pantalla al buscar C-583-2019): se vacia para no confundir
+            # resultados viejos con la respuesta nueva.
+            await page.evaluate(
+                "() => { const v = document.getElementById('verDetalle'); if (v) v.innerHTML = ''; }"
+            )
             await page.click(self.BTN_BUSCAR_PUBLICO)
+            await self._esperar_respuesta_busqueda_publica()
 
             # La tabla de resultados se llena por AJAX; una espera fija puede ganarle a una
             # respuesta lenta de PJUD (mas probable desde la IP del VPS que desde una red
@@ -1205,9 +1259,10 @@ class PjudSessionAsync(_PjudModalScraper):
                 return {"encontrada": False}
 
             # El detalle carga por AJAX; en Penal tarda varios segundos (con 700 fijos no
-            # alcanzaba), asi que se sondea hasta ~12 s.
+            # alcanzaba) y con PJUD lento (causaCivil.php ~10-20 s, medido con C-583-2019)
+            # 12 s tampoco: se sondea hasta ~60 s.
             modal_id = None
-            for _ in range(24):
+            for _ in range(120):
                 await page.wait_for_timeout(500)
                 modal_id = await page.evaluate(JS_MODAL_VISIBLE)
                 if modal_id:
