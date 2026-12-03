@@ -68,6 +68,9 @@ TIMEOUT_RESULTADOS_MIS_CAUSAS_MS = 45_000
 # el AJAX de `#conTipoCausa` (cmbTipos.php) traiga los tipos; ambos llegaron a tardar 9-14 s.
 TIMEOUT_BUSQUEDA_PUBLICA_MS = 90_000
 TIMEOUT_TIPOS_CAUSA_MS = 45_000
+# Espera maxima a que el AJAX de `#conTribunal` traiga los tribunales tras elegir la corte
+# (antes 15 s fijos: expiraba con PJUD lento y tumbaba el job entero).
+TIMEOUT_TRIBUNALES_MS = 45_000
 # Espera maxima a que cargue el detalle de una causa en Mis Causas.
 TIMEOUT_DETALLE_PRIVADA_MS = 120_000
 
@@ -1109,9 +1112,72 @@ class PjudSessionAsync(_PjudModalScraper):
             except Exception:
                 logger.warning("No se pudo activar el radio %s", self.RADIO_RIT)
         await page.select_option("#conCorte", corte)
-        await page.wait_for_function(
-            "document.querySelectorAll('#conTribunal option').length > 1", timeout=15000
+        try:
+            await self._esperar_tribunales()
+        except PlaywrightTimeoutError:
+            # No cargaron los tribunales: se deja evidencia del estado real del formulario
+            # y se reintenta una vez desde cero (recarga + competencia + corte).
+            logger.warning(
+                "#conTribunal sin opciones tras %d s (competencia=%s, corte=%s, url=%s); "
+                "se recarga el formulario y se reintenta",
+                TIMEOUT_TRIBUNALES_MS // 1000, competencia, corte, page.url,
+            )
+            await self._guardar_diagnostico_formulario(f"tribunales-{competencia}-{corte}")
+            await self._cargar_consulta_unificada()
+            await self._ensure_rit_tab()
+            await page.select_option("#competencia", COMPETENCIAS[competencia])
+            await page.wait_for_timeout(400)
+            if self.RADIO_RIT:
+                try:
+                    await page.evaluate(
+                        "(id) => { const r = document.getElementById(id); if (r && !r.checked) r.click(); }",
+                        self.RADIO_RIT,
+                    )
+                    await page.wait_for_timeout(300)
+                except Exception:
+                    logger.warning("No se pudo activar el radio %s", self.RADIO_RIT)
+            await page.select_option("#conCorte", corte)
+            try:
+                await self._esperar_tribunales()
+            except PlaywrightTimeoutError:
+                await self._guardar_diagnostico_formulario(f"tribunales-{competencia}-{corte}-reintento")
+                raise
+
+    async def _esperar_tribunales(self) -> None:
+        await self._page.wait_for_function(
+            "document.querySelectorAll('#conTribunal option').length > 1",
+            timeout=TIMEOUT_TRIBUNALES_MS,
         )
+
+    async def _guardar_diagnostico_formulario(self, nombre: str) -> None:
+        """Screenshot + HTML de `#busRit` (con el estado de selects y `#loadPre`) en
+        `<log_dir>/diagnostico_no_encontrada/`. Nunca debe tumbar el flujo."""
+        try:
+            from api.config import settings
+
+            carpeta = os.path.join(settings.log_dir, "diagnostico_no_encontrada")
+            os.makedirs(carpeta, exist_ok=True)
+            base = f"{nombre}_{int(time.time())}"
+            await self._page.screenshot(path=os.path.join(carpeta, f"{base}.png"), full_page=True)
+            estado = await self._page.evaluate(
+                """() => {
+                    const v = id => { const e = document.getElementById(id); return e ? e.value : null; };
+                    const n = id => { const e = document.getElementById(id); return e ? e.options.length : null; };
+                    const l = document.getElementById('loadPre');
+                    return {competencia: v('competencia'), corte: v('conCorte'),
+                            n_tribunales: n('conTribunal'), tribunal: v('conTribunal'),
+                            loadPre: l ? getComputedStyle(l).display : null,
+                            readyState: document.readyState, title: document.title};
+                }"""
+            )
+            html = await self._page.eval_on_selector(
+                "#busRit", "el => el.outerHTML"
+            ) if await self._page.query_selector("#busRit") else "(no existe #busRit)"
+            with open(os.path.join(carpeta, f"{base}.html"), "w", encoding="utf-8") as f:
+                f.write(f"<!-- url: {self._page.url} -->\n<!-- estado: {estado} -->\n{html}")
+            logger.info("Diagnostico '%s' guardado en %s.{png,html}; estado=%s", nombre, base, estado)
+        except Exception:
+            logger.exception("No se pudo guardar el diagnostico '%s'", nombre)
 
     async def get_tribunales(self, competencia: str, corte: str) -> list[dict]:
         await self._seleccionar_competencia_corte(competencia, corte)
