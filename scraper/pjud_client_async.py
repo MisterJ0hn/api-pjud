@@ -86,7 +86,17 @@ async def _lanzar_navegador(playwright, headless: bool):
         args=["--disable-blink-features=AutomationControlled"],
         ignore_default_args=["--enable-automation"],
     )
-    context = await browser.new_context(locale="es-CL", timezone_id="America/Santiago")
+    # Verificado en VPS (2026-12-04): en headless el WAF rechaza por el UA "HeadlessChrome";
+    # cambiandolo a "Chrome" pasa (plugins/window.chrome no importan).
+    user_agent = None
+    if headless:
+        tmp = await browser.new_context()
+        pg = await tmp.new_page()
+        user_agent = (await pg.evaluate("navigator.userAgent")).replace("HeadlessChrome", "Chrome")
+        await tmp.close()
+    context = await browser.new_context(
+        locale="es-CL", timezone_id="America/Santiago", user_agent=user_agent
+    )
     return browser, context
 
 
