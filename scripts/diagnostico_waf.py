@@ -36,12 +36,23 @@ def ip_salida() -> str:
     return f"no se pudo obtener ({ultimo})"
 
 
-async def probar(headless: bool, parches: bool) -> int:
+async def probar(headless: bool, parches: bool, variante: str = "") -> int:
     print(f"IP de salida: {ip_salida()}")
     print(f"headless={headless}  parches_anti_automatizacion={parches}\n")
     bloqueos = 0
     async with async_playwright() as p:
-        if parches:
+        if variante == "nuevo":  # headless "nuevo": mismo Chrome que el headed (UA, plugins, window.chrome)
+            browser = await p.chromium.launch(
+                headless=headless, channel="chromium",
+                args=["--disable-blink-features=AutomationControlled"],
+                ignore_default_args=["--enable-automation"])
+            ctx = await browser.new_context(locale="es-CL", timezone_id="America/Santiago")
+        elif variante == "ua":  # headless actual + UA sin "Headless"
+            browser, ctx0 = await _lanzar_navegador(p, headless)
+            ua = (await (await ctx0.new_page()).evaluate("navigator.userAgent")).replace("HeadlessChrome", "Chrome")
+            await ctx0.close()
+            ctx = await browser.new_context(locale="es-CL", timezone_id="America/Santiago", user_agent=ua)
+        elif parches:
             browser, ctx = await _lanzar_navegador(p, headless)
         else:  # comportamiento anterior (el que el WAF empezo a rechazar)
             browser = await p.chromium.launch(headless=headless)
@@ -56,7 +67,7 @@ async def probar(headless: bool, parches: bool) -> int:
                 status = resp.status if resp else None
                 titulo = await page.title()
                 cuerpo = (await page.inner_text("body"))[:600].replace("\n", " ")
-                bloqueado = any(m in cuerpo.lower() for m in MARCAS_BLOQUEO) or status in (403, 406)
+                bloqueado = any(m in (cuerpo + " " + titulo).lower() for m in MARCAS_BLOQUEO) or status in (403, 406)
                 bloqueos += bloqueado
                 print(f"   status={status}  titulo={titulo!r}")
                 print(f"   cuerpo: {cuerpo[:250]!r}")
@@ -85,6 +96,7 @@ async def probar(headless: bool, parches: bool) -> int:
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--headed", action="store_true", help="navegador visible (requiere display/xvfb)")
+    ap.add_argument("--variante", choices=["nuevo", "ua"], default="", help="nuevo=channel chromium; ua=UA sin Headless")
     ap.add_argument("--sin-parches", action="store_true", help="lanzar Chromium con valores por defecto")
     a = ap.parse_args()
-    raise SystemExit(asyncio.run(probar(headless=not a.headed, parches=not a.sin_parches)))
+    raise SystemExit(asyncio.run(probar(headless=not a.headed, parches=not a.sin_parches, variante=a.variante)))
