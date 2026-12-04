@@ -75,6 +75,21 @@ TIMEOUT_TRIBUNALES_MS = 45_000
 TIMEOUT_DETALLE_PRIVADA_MS = 120_000
 
 
+async def _lanzar_navegador(playwright, headless: bool):
+    """Lanza Chromium y crea el contexto. El WAF de PJUD (F5 TSPD) empezo a rechazar
+    ("La URL solicitada ha sido rechazada") el Chromium de Playwright con sus valores por
+    defecto (2026-12-03): `navigator.webdriver=true` por `--enable-automation` y
+    locale/zona horaria del servidor (en-US, UTC). Verificado en vivo: quitando esa bandera,
+    desactivando AutomationControlled y fijando es-CL / America/Santiago, el sitio carga."""
+    browser = await playwright.chromium.launch(
+        headless=headless,
+        args=["--disable-blink-features=AutomationControlled"],
+        ignore_default_args=["--enable-automation"],
+    )
+    context = await browser.new_context(locale="es-CL", timezone_id="America/Santiago")
+    return browser, context
+
+
 def _normalizar_tribunal(nombre: str | None) -> str:
     """Normaliza el nombre de un tribunal para comparar ('18º Juzgado Civil de Santiago'
     del <select> vs. el de la cabecera del modal): minusculas, 'º'->'°', espacios
@@ -1007,8 +1022,7 @@ class PjudSessionAsync(_PjudModalScraper):
     async def iniciar(self) -> None:
         logger.info("Iniciando sesion Playwright async (headless=%s)", self._headless)
         self._playwright = await async_playwright().start()
-        self._browser = await self._playwright.chromium.launch(headless=self._headless)
-        self._context = await self._browser.new_context()
+        self._browser, self._context = await _lanzar_navegador(self._playwright, self._headless)
         self._page = await self._context.new_page()
         await self._goto_consulta_unificada()
         logger.info("Sesion Playwright async lista")
@@ -1432,8 +1446,7 @@ class PjudSessionPrivada(_PjudModalScraper):
             self._headless, self._metodo_login,
         )
         self._playwright = await async_playwright().start()
-        self._browser = await self._playwright.chromium.launch(headless=self._headless)
-        self._context = await self._browser.new_context()
+        self._browser, self._context = await _lanzar_navegador(self._playwright, self._headless)
         self._page = await self._context.new_page()
         await self._login()
         logger.info("Sesion Playwright privada lista")
